@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import numpy as np
-
+from decoder import decode_multiscale
 
 
 class DetectHead(nn.Module):
