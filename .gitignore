@@ -1,0 +1,17 @@
+# Python bytecode and tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local virtual environments
+/.venv/
+/venv/
+
+# Training checkpoints, metrics, and inference outputs
+/runs/
+
+# OS metadata
+.DS_Store
+Thumbs.db
