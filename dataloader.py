@@ -4,7 +4,24 @@ from pathlib import Path
 from PIL import Image
 from torch.utils.data import Dataset, DataLoader
 from torchvision.transforms import functional as TF
+import yaml
 
+
+def load_data_config(data):
+    yaml_path = Path(data).resolve()
+
+    with open(yaml_path, "r") as f:
+        config = yaml.safe_load(f)
+
+    root = Path(config.get("path", yaml_path.parent))
+
+    if not root.is_absolute():
+        root = yaml_path.parent / root
+
+    config["train"] = root / config["train"]
+    config["val"] = root / config["val"]
+
+    return config
 
 class Augmentation:
     def __init__(self, hflip=0.5, vflip=0.5):
@@ -48,15 +65,17 @@ def letterbox(image, boxes, imgsz):
 
 
 class YOLODataset(Dataset):
-    def __init__(self, root, split="train", imgsz=640,
-                 augmentation=None):
+    def __init__(self, img_dir, imgsz=640, augmentation=None):
 
-        self.root = Path(root)
         self.imgsz = imgsz
         self.augmentation = augmentation
+        self.img_dir = Path(img_dir)
 
-        self.img_dir = self.root / "images" / split
-        self.label_dir = self.root / "labels" / split
+        parts = list(self.img_dir.parts)
+        idx = len(parts) - 1 - parts[::-1].index("images")
+        parts[idx] = "labels"
+
+        self.label_dir = Path(*parts)
 
         self.images = sorted([
             p for p in self.img_dir.rglob("*")
@@ -139,14 +158,15 @@ def collate_fn(batch):
     return torch.stack(images), list(boxes), list(classes)
 
 
-def create_dataloader(root, split="train", imgsz=640,
+def create_dataloader(data, split="train", imgsz=640,
                       batch_size=8, workers=4):
+
+    config = load_data_config(data)
 
     augmentation = Augmentation() if split == "train" else None
 
     dataset = YOLODataset(
-        root=root,
-        split=split,
+        img_dir=config[split],
         imgsz=imgsz,
         augmentation=augmentation
     )
