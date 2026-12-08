@@ -239,7 +239,7 @@ def train(args):
     weights_dir.mkdir(parents=True, exist_ok=True)
 
     train_loader = create_dataloader(
-        root=args.data,
+        data=args.data,
         split="train",
         imgsz=args.imgsz,
         batch_size=args.batch_size,
@@ -247,7 +247,7 @@ def train(args):
     )
 
     val_loader = create_dataloader(
-        root=args.data,
+        data=args.data,
         split="val",
         imgsz=args.imgsz,
         batch_size=args.batch_size,
