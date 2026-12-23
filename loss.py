@@ -19,7 +19,7 @@ class DetectionLoss(nn.Module):
         cls_target = torch.zeros_like(cls_logits)
         box_loss = bbox.sum() * 0.0
 
-        num_pos = fg_mask.sum().clamp(min=1)
+        num_pos = fg_mask.sum().clamp(min=1)    
 
         for b in range(B):
             mask = fg_mask[b]
@@ -44,6 +44,8 @@ class DetectionLoss(nn.Module):
         cls_loss = F.binary_cross_entropy_with_logits(
             cls_logits, cls_target, reduction="sum"
         ) / num_pos
+
+        
 
         total_loss = (
             self.box_weight * box_loss +
