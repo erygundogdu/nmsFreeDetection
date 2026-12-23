@@ -1,57 +1,28 @@
 import argparse
+import csv
 import random
+import time
 from pathlib import Path
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from PIL import Image
-from torch.utils.data import Dataset, DataLoader
-from torchvision import transforms
+import numpy as np
+from torch.utils.data import DataLoader
 from tqdm import tqdm
 
+from backbone import Backbone
+from dataloader import DIORDataset
 
-# ============================================================
-# Dataset
-# ============================================================
 
-class DIORDataset(Dataset):
-
-    def __init__(self, root, imgsz=800):
-
-        extensions = {".jpg", ".jpeg", ".png", ".tif", ".bmp"}
-
-        self.files = sorted([
-            p for p in Path(root).rglob("*")
-            if p.is_file() and p.suffix.lower() in extensions
-        ])
-
-        if not self.files:
-            raise RuntimeError(f"No images found in {root}")
-
-        self.transform = transforms.Compose([
-            transforms.Resize(
-                (imgsz, imgsz),
-                interpolation=transforms.InterpolationMode.BICUBIC
-            ),
-            transforms.RandomHorizontalFlip(p=0.5),
-            transforms.RandomVerticalFlip(p=0.5),
-            transforms.ToTensor(),
-        ])
-
-        print(f"Dataset: {len(self.files)} images")
-
-    def __len__(self):
-        return len(self.files)
-
-    def __getitem__(self, index):
-
-        with Image.open(self.files[index]) as image:
-            image = image.convert("RGB")
-            image = self.transform(image)
-
-        return image
+SAT_TEACHER = "facebook/dinov3-vitl16-pretrain-sat493m"
+DINO_STUDENT = "facebook/dinov3-convnext-tiny-pretrain-lvd1689m"
+DEFAULT_STAGE2_WEIGHT = 2.0
+DEFAULT_STAGE4_WEIGHT = 0.5
+DEFAULT_DATA = Path(__file__).resolve().parent.parent / "yolov7-improved-ws/data/YOLODIOR-R"
+SAT_MEAN = (0.430, 0.411, 0.296)
+SAT_STD = (0.213, 0.156, 0.143)
 
 
 # ============================================================
@@ -70,48 +41,46 @@ def normalize_image(x, mean, std):
 # Memory-efficient exact Gram loss
 # ============================================================
 
+def resize_map(x, size):
+    if x.shape[-2:] == size:
+        return x
+    return F.interpolate(x, size=size, mode="bicubic", align_corners=False, antialias=True)
+
+
+def teacher_input(images, size):
+    resized = resize_map(images, (size, size)).clamp(0, 1)
+    return normalize_image(resized, SAT_MEAN, SAT_STD)
+
+
+def patch_vectors(features, size):
+    features = resize_map(features.float(), size)
+    return F.normalize(features.flatten(2), dim=1)
+
+
 def gram_loss(student, teacher):
+    with torch.amp.autocast("cuda", enabled=False):
+        vectors = F.normalize(teacher.float().flatten(2), dim=1)
+        return _stage_gram_loss(student, teacher.shape[-2:], vectors, _gram_energy(vectors))
 
-    with torch.cuda.amp.autocast(enabled=False):
 
-        student = student.float()
-        teacher = teacher.float()
+def _gram_energy(vectors):
+    return (vectors @ vectors.transpose(1, 2)).square().sum()
 
-        if teacher.shape[-2:] != student.shape[-2:]:
 
-            teacher = F.interpolate(
-                teacher,
-                size=student.shape[-2:],
-                mode="bicubic",
-                align_corners=False,
-                antialias=True,
-            )
-
-        # B, C, H, W -> B, C, N
-        s = student.flatten(2)
-        t = teacher.flatten(2)
-
-        # Channel-wise L2 normalization
-        s = F.normalize(s, p=2, dim=1)
-        t = F.normalize(t, p=2, dim=1)
-
-        # Exact equivalent of:
-        # MSE(S^T @ S, T^T @ T)
-        ss = s @ s.transpose(1, 2)
-        tt = t @ t.transpose(1, 2)
-        st = s @ t.transpose(1, 2)
-
-        loss = (
-            ss.square().sum()
-            + tt.square().sum()
-            - 2.0 * st.square().sum()
+def _stage_gram_loss(student, size, t, teacher_energy):
+    # Align student features to the selected comparison grid before normalization.
+    student = student.float()
+    if student.shape[-2:] != size:
+        student = F.interpolate(
+            student, size=size, mode="bilinear", align_corners=False
         )
+    s = F.normalize(student.flatten(2), dim=1)
+    cross = s @ t.transpose(1, 2)
+    # Exact MSE(S^T S, T^T T) without constructing token-by-token matrices.
+    loss = _gram_energy(s) + teacher_energy - 2.0 * cross.square().sum()
+    batch, _, tokens = s.shape
+    return (loss / (batch * tokens**2)).clamp_min(0.0)
 
-        B, _, N = s.shape
-
-        loss = loss / (B * N * N)
-
-        return loss.clamp_min(0.0)
 
 
 # ============================================================
@@ -154,22 +123,21 @@ class Student(nn.Module):
 
     def forward(self, x):
 
-        features = []
-
-        for i in range(4):
-
-            x = self.backbone.downsample_layers[i](x)
-            x = self.backbone.stages[i](x)
-
-            features.append(x)
-
-        global_feature = self.global_head(features[-1])
+        if isinstance(self.backbone, Backbone):
+            stage2, stage3, stage4 = self.backbone(x)
+        else:
+            # Original DINOv3 ConvNeXt Torch Hub student.
+            features = []
+            for downsample, stage in zip(self.backbone.downsample_layers, self.backbone.stages):
+                x = stage(downsample(x))
+                features.append(x)
+            stage2, stage3, stage4 = features[1:]
 
         return {
-            "stage2": features[1],
-            "stage3": features[2],
-            "stage4": features[3],
-            "global": global_feature,
+            "stage2": stage2,
+            "stage3": stage3,
+            "stage4": stage4,
+            "global": self.global_head(stage4),
         }
 
 
@@ -193,10 +161,14 @@ class Teacher(nn.Module):
 
         B, _, H, W = x.shape
 
-        outputs = self.backbone.forward_features(x)
-
-        cls_token = outputs["x_norm_clstoken"]
-        patch_tokens = outputs["x_norm_patchtokens"]
+        if hasattr(self.backbone, "forward_features"):
+            outputs = self.backbone.forward_features(x)
+            cls_token = outputs["x_norm_clstoken"]
+            patch_tokens = outputs["x_norm_patchtokens"]
+        else:
+            tokens = self.backbone(pixel_values=x).last_hidden_state
+            cls_token = tokens[:, 0]
+            patch_tokens = tokens[:, 1 + self.backbone.config.num_register_tokens:]
 
         # B, N, D -> B, D, H/16, W/16
         patch_map = patch_tokens.transpose(1, 2).reshape(
@@ -221,9 +193,9 @@ class DistillationLoss(nn.Module):
     def __init__(
         self,
         lambda_global=1.0,
-        lambda_stage2=1.0,
+        lambda_stage2=DEFAULT_STAGE2_WEIGHT,
         lambda_stage3=1.0,
-        lambda_stage4=1.0,
+        lambda_stage4=DEFAULT_STAGE4_WEIGHT,
     ):
 
         super().__init__()
@@ -235,7 +207,7 @@ class DistillationLoss(nn.Module):
 
     def forward(self, student, teacher):
 
-        with torch.cuda.amp.autocast(enabled=False):
+        with torch.amp.autocast("cuda", enabled=False):
 
             loss_global = (
                 1.0 - F.cosine_similarity(
@@ -245,20 +217,16 @@ class DistillationLoss(nn.Module):
                 )
             ).mean()
 
-        loss_stage2 = gram_loss(
-            student["stage2"],
-            teacher["patch"],
-        )
+            patch = teacher["patch"]
+            loss_stage2 = gram_loss(student["stage2"], patch)
 
-        loss_stage3 = gram_loss(
-            student["stage3"],
-            teacher["patch"],
-        )
-
-        loss_stage4 = gram_loss(
-            student["stage4"],
-            teacher["patch"],
-        )
+            # Share the bicubic teacher target at Stage 3 resolution.
+            # Only Stage 4 needs bilinear upsampling to match this grid.
+            size = student["stage3"].shape[-2:]
+            vectors = patch_vectors(patch, size)
+            energy = _gram_energy(vectors)
+            loss_stage3 = _stage_gram_loss(student["stage3"], size, vectors, energy)
+            loss_stage4 = _stage_gram_loss(student["stage4"], size, vectors, energy)
 
         loss = (
             self.lambda_global * loss_global
@@ -280,24 +248,51 @@ class DistillationLoss(nn.Module):
 # Model loading
 # ============================================================
 
+@torch.no_grad()
+def load_dino_student():
+    """Copy DINOv3's four ConvNeXt stages into the detector's checkpoint layout."""
+    from transformers import AutoModel
+
+    source = AutoModel.from_pretrained(DINO_STUDENT, local_files_only=True)
+    backbone = Backbone(pretrained=False)
+    stages = (backbone.stage1, backbone.stage2, backbone.stage3, backbone.stage4)
+    for src, dst in zip(source.model.stages, stages, strict=True):
+        dst[0].load_state_dict(src.downsample_layers.state_dict())
+        for layer, block in zip(src.layers, dst[1], strict=True):
+            # torchvision interleaves permutations and GELU with the learned layers.
+            block.block[0].load_state_dict(layer.depthwise_conv.state_dict())
+            block.block[2].load_state_dict(layer.layer_norm.state_dict())
+            block.block[3].load_state_dict(layer.pointwise_conv1.state_dict())
+            block.block[5].load_state_dict(layer.pointwise_conv2.state_dict())
+            block.layer_scale.copy_(layer.gamma[:, None, None])
+            block.stochastic_depth.p = source.config.drop_path_rate
+    return backbone
+
+
 def load_models(args, device):
 
-    repo = str(Path(args.repo).resolve())
+    if (args.teacher_weights or args.student_weights) and not args.repo:
+        raise ValueError("Local Torch Hub weights require --repo.")
 
-    teacher_backbone = torch.hub.load(
-        repo,
-        "dinov3_vitl16",
-        source="local",
-        weights=str(Path(args.teacher_weights).resolve()),
-    )
+    if args.teacher_weights:
+        teacher_backbone = torch.hub.load(
+            args.repo, "dinov3_vitl16", source="local",
+            weights=str(Path(args.teacher_weights).resolve()),
+        )
+    else:
+        from transformers import AutoModel
 
-    student_backbone = torch.hub.load(
-        repo,
-        "dinov3_convnext_tiny",
-        source="local",
-        weights=str(Path(args.student_weights).resolve()),
-    )
+        teacher_backbone = AutoModel.from_pretrained(SAT_TEACHER, local_files_only=True)
 
+    if args.student_weights:
+        student_backbone = torch.hub.load(
+            args.repo, "dinov3_convnext_tiny", source="local",
+            weights=str(Path(args.student_weights).resolve()),
+        )
+    else:
+        student_backbone = load_dino_student()
+
+    print(f"Student ConvNeXt-Tiny initialized from {args.student_weights or DINO_STUDENT}")
     teacher = Teacher(teacher_backbone).to(device)
     student = Student(student_backbone).to(device)
 
@@ -321,9 +316,13 @@ def train(args):
     if args.teacher_imgsz % 16 != 0:
         raise ValueError("Teacher image size must be divisible by 16.")
 
+    if min(args.accumulate, args.batch_size, args.log_every) < 1:
+        raise ValueError("Batch size, accumulation and logging interval must be positive.")
+
     device = torch.device(args.device)
 
     random.seed(args.seed)
+    np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
 
@@ -354,6 +353,7 @@ def train(args):
     optimizer = torch.optim.AdamW(
         student.parameters(),
         lr=args.lr,
+        betas=(0.9, 0.999),
         weight_decay=args.weight_decay,
     )
 
@@ -371,11 +371,18 @@ def train(args):
     )
 
     # YOLOv7-style automatic mixed precision
-    scaler = torch.cuda.amp.GradScaler(enabled=True)
+    scaler = torch.amp.GradScaler("cuda", init_scale=128.0)
 
-    # DINOv3 SAT normalization
-    teacher_mean = (0.430, 0.411, 0.296)
-    teacher_std = (0.213, 0.156, 0.143)
+    effective = args.batch_size * args.accumulate
+    log_path = save_dir / "metrics.csv"
+    grid = args.teacher_imgsz // 16
+    shared_grid = args.imgsz // 16
+    print(f"Hybrid Gram grids  G2 {grid}x{grid}  |  G3/G4 {shared_grid}x{shared_grid}")
+    print(f"Loss weights  global={args.lambda_global:g}  G2={args.lambda_stage2:g}  "
+          f"G3={args.lambda_stage3:g}  G4={args.lambda_stage4:g}")
+    print(f"AdamW  betas={optimizer.defaults['betas']}  lr={args.lr:g}  wd={args.weight_decay:g}")
+    print(f"Batch {args.batch_size} x {args.accumulate} passes = {effective} images/update"
+          f"  |  Student {args.imgsz}  Teacher {args.teacher_imgsz}  |  {log_path}")
 
     # DINOv3 ConvNeXt LVD normalization
     student_mean = (0.485, 0.456, 0.406)
@@ -388,39 +395,26 @@ def train(args):
         student.train()
         teacher.eval()
 
-        epoch_loss = 0.0
-
-        pbar = tqdm(
-            loader,
-            desc=f"Epoch {epoch + 1}/{args.epochs}",
-        )
-
-        for images in pbar:
+        torch.cuda.reset_peak_memory_stats(device)
+        start = time.monotonic()
+        totals = dict.fromkeys(("total", "global", "gram2", "gram3", "gram4"), 0.0)
+        seen = updates = skipped = 0
+        lr = optimizer.param_groups[0]["lr"]
+        optimizer.zero_grad(set_to_none=True)
+        print(f"\nEpoch {epoch+1}/{args.epochs}   LR {lr:.3g}   Running averages")
+        print("  Images  Updates     Loss   Global       G2       G3       G4   img/s  Peak GB  AMP skips")
+        pbar = tqdm(loader, dynamic_ncols=True, unit="batch", mininterval=0.5, leave=False)
+        for step, images in enumerate(pbar, 1):
 
             images = images.to(
                 device,
                 non_blocking=True,
             )
 
-            optimizer.zero_grad(set_to_none=True)
-
-            # Same image and spatial augmentation for both models
-            teacher_images = F.interpolate(
-                images,
-                size=(
-                    args.teacher_imgsz,
-                    args.teacher_imgsz,
-                ),
-                mode="bicubic",
-                align_corners=False,
-                antialias=True,
-            ).clamp_(0.0, 1.0)
-
-            teacher_images = normalize_image(
-                teacher_images,
-                teacher_mean,
-                teacher_std,
-            )
+            # Weight each image equally, including a partial final accumulation window.
+            if (step - 1) % args.accumulate == 0:
+                window_size = min(effective, len(dataset) - seen)
+            teacher_images = teacher_input(images, args.teacher_imgsz)
 
             student_images = normalize_image(
                 images,
@@ -429,7 +423,8 @@ def train(args):
             )
 
             # FP16 AMP
-            with torch.cuda.amp.autocast(
+            with torch.amp.autocast(
+                "cuda",
                 enabled=True,
                 dtype=torch.float16,
             ):
@@ -449,41 +444,47 @@ def train(args):
                     f"Non-finite loss detected: {metrics}"
                 )
 
-            scaler.scale(loss).backward()
+            n = images.shape[0]
+            scaler.scale(loss * (n / window_size)).backward()
+            seen += n
+            for key in totals:
+                totals[key] += metrics[key] * n
 
-            scaler.unscale_(optimizer)
+            if step % args.accumulate == 0 or step == len(loader):
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(student.parameters(), max_norm=10.0)
+                previous_scale = scaler.get_scale()
+                scaler.step(optimizer)
+                scaler.update()
+                if scaler.get_scale() < previous_scale:
+                    skipped += 1
+                else:
+                    updates += 1
+                optimizer.zero_grad(set_to_none=True)
 
-            torch.nn.utils.clip_grad_norm_(
-                student.parameters(),
-                max_norm=10.0,
+            pbar.set_postfix_str(
+                f"loss {totals['total']/seen:.4f}  updates {updates}", refresh=False
             )
+            if step % args.log_every == 0 or step == len(loader):
+                avg = {k: v / seen for k, v in totals.items()}
+                speed = seen / (time.monotonic() - start)
+                peak = torch.cuda.max_memory_allocated(device) / 1024**3
+                losses = " ".join(f"{value:8.4f}" for value in avg.values())
+                tqdm.write(f"{seen:8} {updates:8} {losses} {speed:7.2f} {peak:8.2f} {skipped:10}")
+                row = dict(epoch=epoch+1, images=seen, updates=updates, lr=lr, **avg,
+                           images_per_sec=speed, peak_gib=peak, amp_skips=skipped)
+                with log_path.open("a", newline="") as file:
+                    writer = csv.DictWriter(file, fieldnames=row)
+                    if file.tell() == 0:
+                        writer.writeheader()
+                    writer.writerow(row)
 
-            scaler.step(optimizer)
-            scaler.update()
-
-            epoch_loss += metrics["total"]
-
-            pbar.set_postfix({
-                "global": f'{metrics["global"]:.4f}',
-                "G2": f'{metrics["gram2"]:.4f}',
-                "G3": f'{metrics["gram3"]:.4f}',
-                "G4": f'{metrics["gram4"]:.4f}',
-                "loss": f'{metrics["total"]:.4f}',
-                "VRAM": (
-                    f"{torch.cuda.max_memory_allocated(device)"
-                    f" / 1024**3:.2f}G"
-                ),
-            })
-
-        epoch_loss /= len(loader)
-
+        if not updates:
+            raise FloatingPointError("AMP skipped every update. Check gradients and loss scaling.")
+        epoch_loss = totals["total"] / seen
         scheduler.step()
-
-        print(
-            f"Epoch: {epoch + 1} | "
-            f"Loss: {epoch_loss:.6f} | "
-            f"LR: {optimizer.param_groups[0]['lr']:.8f}"
-        )
+        print(f"Epoch {epoch+1} complete  |  loss {epoch_loss:.6f}  |  "
+              f"best {min(best_loss, epoch_loss):.6f}  |  {time.monotonic()-start:.1f}s")
 
         # Save full training checkpoint
         checkpoint = {
@@ -528,26 +529,29 @@ def parse_args():
 
     parser = argparse.ArgumentParser()
 
-    parser.add_argument("--repo", required=True)
-    parser.add_argument("--data", required=True)
+    parser.add_argument("--repo")
+    parser.add_argument("--data", default=str(DEFAULT_DATA),
+                        help="Dataset root (excluding go_pro_tayfun) or a single images directory")
 
-    parser.add_argument("--teacher-weights", required=True)
-    parser.add_argument("--student-weights", required=True)
+    parser.add_argument("--teacher-weights")
+    parser.add_argument("--student-weights")
 
     parser.add_argument("--imgsz", type=int, default=800)
     parser.add_argument("--teacher-imgsz", type=int, default=1600)
 
     parser.add_argument("--epochs", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--accumulate", type=int, default=8, help="Batches per AdamW update")
+    parser.add_argument("--log-every", type=int, default=100, help="Batches per console and CSV row")
     parser.add_argument("--workers", type=int, default=4)
 
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=0.01)
 
     parser.add_argument("--lambda-global", type=float, default=1.0)
-    parser.add_argument("--lambda-stage2", type=float, default=1.0)
+    parser.add_argument("--lambda-stage2", type=float, default=DEFAULT_STAGE2_WEIGHT)
     parser.add_argument("--lambda-stage3", type=float, default=1.0)
-    parser.add_argument("--lambda-stage4", type=float, default=1.0)
+    parser.add_argument("--lambda-stage4", type=float, default=DEFAULT_STAGE4_WEIGHT)
 
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=42)

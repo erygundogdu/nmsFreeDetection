@@ -1,3 +1,5 @@
+import cv2
+import numpy as np
 import torch
 import random
 from pathlib import Path
@@ -58,10 +60,62 @@ def letterbox(image, boxes, imgsz):
     canvas = Image.new("RGB", (imgsz, imgsz), (114, 114, 114))
     canvas.paste(image, (px, py))
 
+    if boxes is None:
+        return canvas, None
+
     boxes[:, [0, 2]] = boxes[:, [0, 2]] * (nw / W) + px
     boxes[:, [1, 3]] = boxes[:, [1, 3]] * (nh / H) + py
 
     return canvas, boxes
+
+
+def augment_distillation(image):
+    """Image-only transforms from yolov7-improved-ws hyp.scratch.p5.yaml."""
+    w, h = image.size
+    # random_perspective adds 0.1 to the upper scale bound.
+    matrix = cv2.getRotationMatrix2D(
+        (w / 2, h / 2), random.uniform(-5, 5), random.uniform(0.85, 1.25)
+    )
+    matrix[:, 2] += [random.uniform(-0.1, 0.1) * size for size in (w, h)]
+    rgb = cv2.warpAffine(np.asarray(image), matrix, (w, h), borderValue=(114, 114, 114))
+
+    gains = 1 + np.random.uniform(-1, 1, 3) * [0.015, 0.7, 0.4]
+    lut = np.arange(256)[:, None] * gains
+    lut[:, 0] %= 180
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    hsv = cv2.LUT(hsv, lut.clip(0, 255).astype(np.uint8).reshape(256, 1, 3))
+    rgb = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+    if random.random() < 0.3:
+        rgb = cv2.flip(rgb, 0)
+    if random.random() < 0.3:
+        rgb = cv2.flip(rgb, 1)
+    return TF.to_tensor(rgb)
+
+
+class DIORDataset(Dataset):
+    """Read RGB images without opening or requiring annotations."""
+
+    def __init__(self, root, imgsz=800):
+        root = Path(root)
+        folders = sorted(root.glob("*/images")) or [root]
+        folders = [p for p in folders if "go_pro_tayfun" not in p.parts]
+        extensions = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".webp"}
+        self.files = sorted(
+            path for folder in folders for path in folder.rglob("*")
+            if path.suffix.lower() in extensions and path.is_file()
+        )
+        if not self.files:
+            raise RuntimeError(f"No images found in {root}")
+        self.imgsz = imgsz
+        print(f"Dataset: {len(self.files)} images from {', '.join(map(str, folders))}")
+
+    def __len__(self):
+        return len(self.files)
+
+    def __getitem__(self, index):
+        with Image.open(self.files[index]) as image:
+            image, _ = letterbox(image.convert("RGB"), None, self.imgsz)
+        return augment_distillation(image)
 
 
 class YOLODataset(Dataset):
