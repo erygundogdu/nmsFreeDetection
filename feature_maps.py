@@ -10,7 +10,6 @@ from dataloader import letterbox
 
 DIOR = {"10463": (320, 248), "09601": (194, 181), "14697": (430, 558),
         "07040": (274, 376), "01948": (302, 450)}
-BARTIN = ("1100_260", "out_28620", "sabah2_14", "oglen1_360", "aksam1_232")
 
 
 def probes(data):
@@ -20,14 +19,6 @@ def probes(data):
         path = images / f"{name}.jpg"
         if path.is_file():
             yield "dior", path, (x / 800, y / 800)
-    bartin = images.parent.parent.parent / "BARTIN_GEMI_SPLIT/val"
-    for name in BARTIN:
-        path = bartin / "images" / f"{name}_crop1664.jpg"
-        label = bartin / "labels" / path.with_suffix(".txt").name
-        if path.is_file() and label.is_file():
-            fields = label.read_text().split()
-            if len(fields) >= 5:
-                yield "bartin", path, (float(fields[1]), float(fields[2]))
 
 
 def cosine_map(features, xy):
@@ -37,7 +28,7 @@ def cosine_map(features, xy):
     return (v[:, y, x] @ v.flatten(1)).reshape(h, w).cpu()
 
 
-def render(samples, dest, epoch, zoom=False):
+def render(samples, dest, epoch, zoom=False, labels=("Teacher", "P3", "P4", "P5")):
     from matplotlib.figure import Figure
 
     fig = Figure(figsize=(3 * len(samples) + 0.8, 16))
@@ -47,7 +38,7 @@ def render(samples, dest, epoch, zoom=False):
         x, y = xy
         side = .24 if zoom else 1.
         left, top = [min(max(p-side/2, 0), 1-side) for p in xy]
-        axes[0, col].set_title(name.replace("_crop1664", ""), fontsize=12)
+        axes[0, col].set_title(name, fontsize=12)
         for row, ax in enumerate(axes[:, col]):
             if row == 0:
                 ax.imshow(image, extent=(0, 1, 1, 0))
@@ -58,7 +49,7 @@ def render(samples, dest, epoch, zoom=False):
             ax.set(xlim=(left, left+side), ylim=(top+side, top), xticks=[], yticks=[])
             ax.set_frame_on(False)
     axes[0, 0].set_ylabel("Input")
-    for ax, label, m in zip(axes[1:, 0], ("Teacher", "P3", "P4", "P5"), samples[0][3]):
+    for ax, label, m in zip(axes[1:, 0], labels, samples[0][3]):
         ax.set_ylabel(f"{label}   {m.shape[0]} x {m.shape[1]}")
     fig.suptitle(f"{dest.stem.upper()}    /    Epoch {epoch}    /    Patch cosine similarity", y=.982)
     fig.colorbar(heat, cax=fig.add_axes([.35, .021, .34, .01]), orientation="horizontal")
@@ -138,8 +129,6 @@ def save_maps(args, epoch, teacher, student, teacher_input):
             print(f"No fixed probe images found under {args.data}")
         for group, samples in groups.items():
             render(samples, folder / f"{group}.png", epoch)
-            if group == "bartin":
-                render(samples, folder / "bartin_zoom.png", epoch, zoom=True)
             if group == "dior" and epoch:
                 for name, image, _, _ in samples:
                     if name == "10463":

@@ -13,8 +13,8 @@ __pycache__/
 /runs/
 
 # Local visualization scripts
-/export_bartin.py
-/export_grams.py
+/export_*.py
+/feature_maps_local.py
 
 # OS metadata
 .DS_Store
