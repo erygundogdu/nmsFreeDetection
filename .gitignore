@@ -12,6 +12,10 @@ __pycache__/
 # Training checkpoints, metrics, and inference outputs
 /runs/
 
+# Local visualization scripts
+/export_bartin.py
+/export_grams.py
+
 # OS metadata
 .DS_Store
 Thumbs.db
