@@ -305,6 +305,16 @@ def load_models(args, device):
 # Training
 # ============================================================
 
+def export_epoch_maps(args, epoch, teacher, student):
+    if args.feature_every <= 0 or epoch % args.feature_every:
+        return
+    try:
+        from feature_maps import save_maps
+        save_maps(args, epoch, teacher, student, teacher_input)
+    except Exception as exc:
+        print(f"Feature export failed at epoch {epoch}: {exc!r}", flush=True)
+
+
 def train(args):
 
     if not torch.cuda.is_available():
@@ -348,6 +358,7 @@ def train(args):
 
     # Models
     teacher, student = load_models(args, device)
+    export_epoch_maps(args, 0, teacher, student)
 
     # Optimizer
     optimizer = torch.optim.AdamW(
@@ -520,6 +531,8 @@ def train(args):
 
             print("Best backbone saved.")
 
+        export_epoch_maps(args, epoch + 1, teacher, student)
+
 
 # ============================================================
 # Arguments
@@ -540,6 +553,8 @@ def parse_args():
     parser.add_argument("--teacher-imgsz", type=int, default=1600)
 
     parser.add_argument("--epochs", type=int, default=50)
+    parser.add_argument("--feature-every", type=int, default=5,
+                        help="Save feature maps at epoch 0 and every N epochs (0 disables)")
     parser.add_argument("--batch-size", type=int, default=1)
     parser.add_argument("--accumulate", type=int, default=8, help="Batches per AdamW update")
     parser.add_argument("--log-every", type=int, default=100, help="Batches per console and CSV row")
