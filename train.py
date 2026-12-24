@@ -254,10 +254,17 @@ def train(args):
         workers=args.workers
     )
 
+    checkpoint = None
+    args.use_fpn = True
+    if args.resume:
+        checkpoint = torch.load(args.resume, map_location=device, weights_only=True)
+        args.use_fpn = checkpoint["args"].get("use_fpn", False)
+
     model = Detector(
         nc=args.nc,
         hidden=args.hidden,
-        pretrained=not args.no_pretrained and not args.resume
+        pretrained=not args.no_pretrained and not args.resume,
+        use_fpn=args.use_fpn
     ).to(device)
 
     criterion = DetectionLoss().to(device)
@@ -277,14 +284,7 @@ def train(args):
     best_loss = float("inf")
     history = []
 
-    if args.resume:
-
-        checkpoint = torch.load(
-            args.resume,
-            map_location=device,
-            weights_only=True
-        )
-
+    if checkpoint is not None:
         model.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
         scaler.load_state_dict(checkpoint["scaler"])

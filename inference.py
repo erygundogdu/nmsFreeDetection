@@ -111,7 +111,8 @@ def inference(args):
     model = Detector(
         nc=config["nc"],
         hidden=config["hidden"],
-        pretrained=False
+        pretrained=False,
+        use_fpn=config.get("use_fpn", False)
     )
 
     model.load_state_dict(checkpoint["model"])
