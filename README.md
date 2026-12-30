@@ -142,3 +142,26 @@ python prepare_transfer.py runs/transfer_new --run runs/distillation_resnet18_kl
 
 Keep the weights on your own machines and follow the
 [DINOv3 license](https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md).
+
+## Portable ResNet-18 resume
+
+With the transferred data, weights and epoch 11 run in the layout above,
+run these commands from the repository root on a CUDA machine.
+
+```bash
+python distill_v2.py --config configs/resnet18.yaml --check
+python distill_v2.py --config configs/resnet18.yaml
+```
+
+YAML paths resolve from the repository root. CLI flags override YAML values.
+The preset uses one GPU, global batch 64, AdamW learning rates 0.00002
+(backbone) and 0.0002 (neck and projections), and weight decay 0.01.
+Explicit optimizer settings override checkpoint values while keeping AdamW
+moments and step counters. Omit these keys to keep checkpoint settings.
+Epochs specifies the total including completed epochs.
+
+For smaller GPUs try `--batch-size 8 --accumulate 8` to keep 64 images per
+full update. BatchNorm still sees smaller batches. For two GPUs use
+`--device 0 1`. Each GPU needs an even number of images per forward.
+Use `--workers 0` to disable loader subprocesses. For a new run add
+`--no-resume --save-dir runs/new_resnet18`.

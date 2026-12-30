@@ -5,6 +5,7 @@ import random
 import time
 from pathlib import Path
 
+import yaml
 import numpy as np
 import torch
 from torch import nn
@@ -60,62 +61,69 @@ def unit(x):
     return F.normalize(x.float().flatten(2), dim=1)
 
 
-def energy(x):
-    return (x @ x.mT).square().sum()
+def sample_positions(batch, tokens, device, generator):
+    if batch == 2:
+        # Preserve historical validation samples and RNG order.
+        def draw(count):
+            return torch.randperm(tokens, device=device, generator=generator)[:count]
+        return torch.stack((draw(512), draw(512))), torch.stack((draw(128), draw(128)))
+    # Independent sampling without replacement for each image and objective.
+    def draw_rows(count):
+        keys = torch.rand(batch, tokens, device=device, generator=generator)
+        return keys.topk(min(count, tokens), dim=1, sorted=False).indices
+    return draw_rows(512), draw_rows(128)
 
 
-def retrieval_kl(t, projected, generator=None, queries=128, tau=.05):
-    """Bidirectional teacher-query KL over spatial positions, with unit [2,C,N] features."""
-    t = t.detach()
-    losses = []
-    for src, dst in ((0, 1), (1, 0)):
-        idx = torch.randperm(t.size(-1), device=t.device, generator=generator)[:queries]
-        q = t[src].index_select(1, idx).T
-        target = F.log_softmax((q @ t[dst]) / tau, dim=-1)
-        pred = F.log_softmax((q @ projected[dst]) / tau, dim=-1)
-        losses.append(F.kl_div(pred, target, log_target=True, reduction='batchmean'))
-    return (losses[0] + losses[1]) / 2
+def gather_positions(x, indices):
+    return x.gather(2, indices[:, None].expand(-1, x.size(1), -1))
 
 
 def pair_terms(outputs, patch, generator=None):
-    # All losses are computed in FP32 outside autocast.
     p3, n3, p_proj, n_proj = outputs
     t = unit(patch)
     n = unit(n3)
     batch, _, tokens = t.shape
-    assert batch == 2 and p3.shape[-2:] == n3.shape[-2:] == patch.shape[-2:]
-    teacher_energy = energy(t)
+    assert p3.shape[-2:] == n3.shape[-2:] == patch.shape[-2:]
+    positions, queries = sample_positions(batch, tokens, t.device, generator)
+
+    def energy(x, y):
+        # Reduce each adjacent pair separately before clamping roundoff.
+        return torch.bmm(x, y.mT).square().reshape(batch // 2, -1).sum(1)
+
+    teacher_energy = energy(t, t)
 
     def gram(s):
-        value = energy(s) + teacher_energy - 2 * (s @ t.mT).square().sum()
-        return value.clamp_min(0) / (batch * tokens**2)
+        value = energy(s, s) + teacher_energy - 2 * energy(s, t)
+        return value.clamp_min(0).mean() / (2 * tokens**2)
 
     def direct(normalized):
         return 1 - (normalized * t).sum(1).mean()
 
-    # Use the same two independent sets of positions for student and teacher.
-    i, j = [torch.randperm(tokens, device=t.device, generator=generator)[:512] for _ in range(2)]
     def pairs(v):
-        return v[0].index_select(1, i).T @ v[1].index_select(1, j)
+        sampled = gather_positions(v, positions)
+        return torch.bmm(sampled[::2].mT, sampled[1::2])
 
     decoded = unit(n_proj)
+    # Swap only the small query tensors so each destination receives
+    # queries from its partner, in both directions.
+    q = gather_positions(t.detach(), queries)
+    q = q.unflatten(0, (-1, 2)).flip(1).flatten(0, 1).mT
+
+    def logits(features):
+        return F.log_softmax(torch.bmm(q, features) / .05, dim=-1)
+
+    kl = F.kl_div(logits(decoded), logits(t.detach()), log_target=True,
+                  reduction='batchmean') / q.size(1)
     return dict(p3_gram=gram(unit(p3)), p3_cos=direct(unit(p_proj)),
                 n3_gram=gram(n), n3_cos=direct(decoded),
-                cross=F.mse_loss(pairs(n), pairs(t)),
-                retrieval_kl=retrieval_kl(t, decoded, generator))
+                cross=F.mse_loss(pairs(n), pairs(t)), retrieval_kl=kl)
 
 
 def objective(outputs, patch, generator=None):
     batch = patch.size(0)
     if not batch or batch % 2 or any(x.size(0) != batch for x in outputs):
         raise ValueError('Teacher and student must have matching batches of complete image pairs.')
-    # Each adjacent pair gets independent query samples after the batched forward.
-    if batch == 2:
-        terms = pair_terms(outputs, patch, generator)
-    else:
-        pairs = [pair_terms([x[i:i+2] for x in outputs], patch[i:i+2], generator)
-                 for i in range(0, batch, 2)]
-        terms = {k: torch.stack([p[k] for p in pairs]).mean() for k in WEIGHTS}
+    terms = pair_terms(outputs, patch, generator)
     loss = sum(terms[k] * w for k, w in WEIGHTS.items())
     if not torch.isfinite(loss):
         raise FloatingPointError(str(terms))
@@ -152,11 +160,26 @@ def train_batch(teacher, model, images):
     return forward_batch(teacher, model, images)
 
 
+def configure_optimizer(optimizer, backbone_lr=None, neck_lr=None, weight_decay=None):
+    # Apply explicit overrides after restoring AdamW moments and step counters.
+    for index, group in enumerate(optimizer.param_groups):
+        lr = backbone_lr if index == 0 else neck_lr
+        if lr is not None:
+            group['lr'] = lr
+        if weight_decay is not None:
+            group['weight_decay'] = weight_decay
+
+
 def set_phase(student, optimizer, frozen):
     student.train()
     student.backbone.requires_grad_(not frozen)
     student.backbone.train(not frozen)
-    optimizer.param_groups[0]['lr'] = 0. if frozen else 1e-5
+    backbone = optimizer.param_groups[0]
+    if frozen:
+        backbone.setdefault('unfrozen_lr', backbone['lr'])
+        backbone['lr'] = 0.
+    elif 'unfrozen_lr' in backbone:
+        backbone['lr'] = backbone.pop('unfrozen_lr')
 
 
 def memory():
@@ -353,7 +376,8 @@ def batch_config(world, batch_size=None, accumulate=None):
 
 
 def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA,
-          val_data=None, weights_dir=DEFAULT_WEIGHTS, check=False, batch_size=None):
+          val_data=None, weights_dir=DEFAULT_WEIGHTS, check=False, batch_size=None,
+          epochs=20, workers=2, backbone_lr=None, neck_lr=None, weight_decay=None):
     world = parallel.gpu_count()
     rank = parallel.rank()
     global_batch, accumulate = batch_config(world, batch_size, accumulate)
@@ -394,6 +418,10 @@ def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA
                 raise ValueError('Loss changed. Copy last.pt to a fresh --save-dir before resuming.')
             best = refresh_validation(folder, teacher, student, ck, val)
         del ck
+    configure_optimizer(optimizer, backbone_lr, neck_lr, weight_decay)
+    parallel.log('AdamW (backbone, neck, encoder_proj, decoder_proj) lr:',
+                 [g['lr'] for g in optimizer.param_groups], 'weight decay:',
+                 [g['weight_decay'] for g in optimizer.param_groups])
     if resume or world > 1:
         seed = 42 + start_epoch + rank
         torch.manual_seed(seed)
@@ -402,11 +430,11 @@ def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA
     # Cross-image objectives always operate on a complete local pair.
     sampler = parallel.sampler(dataset, seed=42, drop_last=True)
     loader = DataLoader(dataset, batch_size=per_gpu * parallel.local_replicas(), shuffle=sampler is None, sampler=sampler,
-                        drop_last=True, pin_memory=True, num_workers=2, persistent_workers=True,
-                        multiprocessing_context=parallel.loader_context(2))
+                        drop_last=True, pin_memory=True, num_workers=workers, persistent_workers=workers > 0,
+                        multiprocessing_context=parallel.loader_context(workers))
     train_model = parallel.wrap(PairLoss(teacher, student) if parallel.local_replicas() > 1 else student)
     parallel.log('Student', arch, student.initial_weights, 'Teacher', SAT_TEACHER)
-    parallel.log(f'20 epochs | {world} GPU(s) x {per_gpu} images x {accumulate} passes = '
+    parallel.log(f'{epochs} epochs | {world} GPU(s) x {per_gpu} images x {accumulate} passes = '
           f'{global_batch * accumulate} images/update | 800 -> 1600 | ShipRS val {len(val)}', WEIGHTS)
     if check:
         for path in val:
@@ -424,7 +452,7 @@ def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA
     if rank == 0 and start_epoch == 1:
         save_maps(teacher, student, folder, 0, data)
     parallel.barrier()
-    for epoch in range(start_epoch, 21):
+    for epoch in range(start_epoch, epochs + 1):
         if sampler is not None:
             sampler.set_epoch(epoch)
         frozen = False
@@ -435,7 +463,7 @@ def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA
         totals = {}
         updates = skipped = 0
         norm = 0.0
-        parallel.log(f'Epoch {epoch}/20 | frozen={frozen} | backbone lr={optimizer.param_groups[0]["lr"]} | neck/proj lr=0.0001')
+        parallel.log(f'Epoch {epoch}/{epochs} | frozen={frozen} | backbone lr={optimizer.param_groups[0]["lr"]} | neck/proj lr={optimizer.param_groups[1]["lr"]}')
         probe = next(student.backbone.parameters())
         initial = probe.detach().clone() if epoch == 1 else None
         for step, images in enumerate(loader, 1):
@@ -499,14 +527,22 @@ def main(args):
     data = args.data or (local_data if local_data.is_dir() else DEFAULT_DATA)
     train(args.save_dir or Path('runs') / default_dir, args.resume, args.arch, args.accumulate,
           data=data, val_data=args.val_data, weights_dir=args.weights_dir, check=args.check,
-          batch_size=args.batch_size)
+          batch_size=args.batch_size, epochs=args.epochs, workers=args.workers,
+          backbone_lr=args.backbone_lr, neck_lr=args.neck_lr, weight_decay=args.weight_decay)
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser()
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('--config', type=Path, help='YAML training defaults')
+    config, _ = parser.parse_known_args(argv)
+    parser.add_argument('--epochs', type=int, default=20)
+    parser.add_argument('--workers', type=int, default=2)
+    parser.add_argument('--backbone-lr', type=float)
+    parser.add_argument('--neck-lr', type=float, help='LR for neck and both projections')
+    parser.add_argument('--weight-decay', type=float)
     parser.add_argument('--arch', choices=('convnext', 'resnet18'), default='convnext')
     parser.add_argument('--save-dir', type=Path)
-    parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--resume', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--data', type=Path, help='DIOR root with train/images, val/images and test/images')
     parser.add_argument('--val-data', type=Path, help='ShipRSImageNet_V1.1 root or VOC_Format directory')
     parser.add_argument('--weights-dir', type=Path, default=DEFAULT_WEIGHTS, help='Portable model directory')
@@ -514,4 +550,46 @@ if __name__ == '__main__':
     parallel.add_device_argument(parser)
     parser.add_argument('--batch-size', type=int, help='Global images per forward, even per GPU (default 2 per GPU)')
     parser.add_argument('--accumulate', type=int, help='Steps per update (default targets 8 images globally)')
-    parallel.launch(main, parser.parse_args())
+    if config.config:
+        try:
+            defaults = yaml.safe_load(config.config.read_text(encoding='utf-8'))
+        except (OSError, yaml.YAMLError) as exc:
+            parser.error(str(exc))
+        if not isinstance(defaults, dict):
+            parser.error('Expected a YAML mapping')
+        allowed = set(vars(parser.parse_args([]))) - {'config', 'check'}
+        for key, value in defaults.items():
+            if key not in allowed:
+                parser.error(f'Unknown config key: {key}')
+            if key in ('data', 'val_data', 'weights_dir', 'save_dir'):
+                if not isinstance(value, str) or not value.strip():
+                    parser.error(f'Invalid path for {key}')
+                defaults[key] = ROOT / value
+            elif key == 'device':
+                if not isinstance(value, list) or not value or any(type(i) is not int or i < 0 for i in value):
+                    parser.error('device must be a list of GPU indices')
+                defaults[key] = list(map(str, value))
+            elif key == 'resume':
+                if not isinstance(value, bool):
+                    parser.error('resume must be true or false')
+            elif key == 'arch':
+                if value not in ('resnet18', 'convnext'):
+                    parser.error('Invalid arch')
+            elif key in ('backbone_lr', 'neck_lr', 'weight_decay'):
+                if type(value) not in (int, float, str):
+                    parser.error(f'Invalid number for {key}')
+            elif type(value) is not int:
+                parser.error(f'Expected integer for {key}')
+        parser.set_defaults(**defaults)
+    args = parser.parse_args(argv)
+    if args.epochs < 1 or args.workers < 0:
+        parser.error('epochs must be positive and workers nonnegative')
+    for key in ('backbone_lr', 'neck_lr', 'weight_decay'):
+        value = getattr(args, key)
+        if value is not None and (not np.isfinite(value) or value < 0):
+            parser.error(f'{key} must be finite and nonnegative')
+    return args
+
+
+if __name__ == '__main__':
+    parallel.launch(main, parse_args())

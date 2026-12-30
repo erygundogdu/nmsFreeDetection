@@ -1,0 +1,15 @@
+# Paths are relative to the repository root.
+arch: resnet18
+device: [0]
+data: data/YOLODIOR-R
+val_data: data/ShipRSImageNet_V1.1
+weights_dir: weights
+save_dir: runs/distillation_resnet18_kl035
+resume: true
+epochs: 20  # total, including completed epochs
+batch_size: 64  # global, even number of images per GPU
+accumulate: 1
+workers: 2
+backbone_lr: 0.00002
+neck_lr: 0.0002  # neck and both projections
+weight_decay: 0.01
