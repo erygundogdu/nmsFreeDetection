@@ -1,3 +1,4 @@
+import parallel_train as parallel
 import cv2
 import numpy as np
 import torch
@@ -107,7 +108,7 @@ class DIORDataset(Dataset):
         if not self.files:
             raise RuntimeError(f"No images found in {root}")
         self.imgsz = imgsz
-        print(f"Dataset: {len(self.files)} images from {', '.join(map(str, folders))}")
+        parallel.log(f"Dataset: {len(self.files)} images from {', '.join(map(str, folders))}")
 
     def __len__(self):
         return len(self.files)
@@ -225,11 +226,14 @@ def create_dataloader(data, split="train", imgsz=640,
         augmentation=augmentation
     )
 
+    sampler = parallel.sampler(dataset) if split == "train" else None
     return DataLoader(
         dataset,
         batch_size=batch_size,
-        shuffle=(split == "train"),
+        shuffle=(split == "train" and sampler is None),
+        sampler=sampler,
         num_workers=workers,
+        multiprocessing_context=parallel.loader_context(workers),
         pin_memory=torch.cuda.is_available(),
         persistent_workers=(workers > 0),
         collate_fn=collate_fn

@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.distributed as dist
 import torch.nn.functional as F
 from assign import box_ciou
 
@@ -19,7 +20,13 @@ class DetectionLoss(nn.Module):
         cls_target = torch.zeros_like(cls_logits)
         box_loss = bbox.sum() * 0.0
 
-        num_pos = fg_mask.sum().clamp(min=1)    
+        num_pos = fg_mask.sum()
+        if self.training and dist.is_initialized():
+            # DDP averages gradients, so normalize by the global mean count.
+            dist.all_reduce(num_pos)
+            num_pos = num_pos.clamp(min=1) / dist.get_world_size()
+        else:
+            num_pos = num_pos.clamp(min=1)
 
         for b in range(B):
             mask = fg_mask[b]

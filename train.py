@@ -10,6 +10,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from tqdm import tqdm
 
+import parallel_train as parallel
 from model import Detector
 from decoder import decode_multiscale
 from assign import assign
@@ -30,7 +31,7 @@ def parse_args():
     parser.add_argument("--lr", type=float, default=0.0001)
     parser.add_argument("--weight-decay", type=float, default=0.0005)
     parser.add_argument("--topk", type=int, default=10)
-    parser.add_argument("--device", type=str, default="cuda:0")
+    parallel.add_device_argument(parser)
     parser.add_argument("--name", type=str, default="exp")
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--amp", action="store_true")
@@ -44,6 +45,9 @@ def run_epoch(model, loader, criterion, device, epoch,
 
     training = optimizer is not None
     model.train(training)
+    criterion.train(training)
+    raw_model = model.module if isinstance(
+        model, (torch.nn.DataParallel, torch.nn.parallel.DistributedDataParallel)) else model
 
     total_loss = 0.0
     total_box = 0.0
@@ -55,6 +59,7 @@ def run_epoch(model, loader, criterion, device, epoch,
     progress = tqdm(
         loader,
         desc=description,
+        disable=parallel.rank() != 0,
         dynamic_ncols=True,
         leave=True
     )
@@ -87,7 +92,7 @@ def run_epoch(model, loader, criterion, device, epoch,
             preds = tuple(p.float() for p in preds)
 
             bbox, cls_logits, grid = decode_multiscale(
-                preds, model.head.strides
+                preds, raw_model.head.strides
             )
 
             fg_mask, matched_gt = assign(
@@ -145,11 +150,12 @@ def run_epoch(model, loader, criterion, device, epoch,
             "size": images.shape[-1]
         })
 
-    return {
+    metrics = {
         "loss": total_loss / total_images,
         "box": total_box / total_images,
         "cls": total_cls / total_images
     }
+    return parallel.mean_metrics(metrics, device) if training else metrics
 
 
 def save_results(history, save_dir):
@@ -238,11 +244,14 @@ def train(args):
     weights_dir = save_dir / "weights"
     weights_dir.mkdir(parents=True, exist_ok=True)
 
+    world = parallel.world_size()
+    if args.batch_size < 1 or args.batch_size % parallel.gpu_count():
+        raise ValueError('--batch-size must be positive and divisible by the GPU count')
     train_loader = create_dataloader(
         data=args.data,
         split="train",
         imgsz=args.imgsz,
-        batch_size=args.batch_size,
+        batch_size=args.batch_size // world,
         workers=args.workers
     )
 
@@ -293,30 +302,33 @@ def train(args):
         best_loss = checkpoint["best_loss"]
         history = checkpoint["history"]
 
-        print(f"Resuming from epoch {start_epoch + 1}")
+        parallel.log(f"Resuming from epoch {start_epoch + 1}")
 
+    distributed_model = parallel.wrap(model)
     params = sum(p.numel() for p in model.parameters())
     trainable = sum(
         p.numel() for p in model.parameters()
         if p.requires_grad
     )
 
-    print(f"\nDevice:           {device}")
-    print(f"Parameters:       {params:,}")
-    print(f"Trainable:        {trainable:,}")
-    print(f"Training images:  {len(train_loader.dataset)}")
-    print(f"Validation images:{len(val_loader.dataset)}")
-    print(f"Image size:       {args.imgsz}")
-    print(f"Batch size:       {args.batch_size}")
-    print(f"Workers:          {args.workers}")
-    print(f"AMP:              {scaler.is_enabled()}")
-    print(f"Save directory:   {save_dir}")
-    print(f"Epochs:           {args.epochs}\n")
+    parallel.log(f"\nDevice:           {device}")
+    parallel.log(f"Parameters:       {params:,}")
+    parallel.log(f"Trainable:        {trainable:,}")
+    parallel.log(f"Training images:  {len(train_loader.dataset)}")
+    parallel.log(f"Validation images:{len(val_loader.dataset)}")
+    parallel.log(f"Image size:       {args.imgsz}")
+    parallel.log(f"Batch size:       {args.batch_size}")
+    parallel.log(f"Workers:          {args.workers}")
+    parallel.log(f"AMP:              {scaler.is_enabled()}")
+    parallel.log(f"Save directory:   {save_dir}")
+    parallel.log(f"Epochs:           {args.epochs}\n")
 
     for epoch in range(start_epoch, args.epochs):
 
+        if world > 1:
+            train_loader.sampler.set_epoch(epoch)
         train_metrics = run_epoch(
-            model,
+            distributed_model,
             train_loader,
             criterion,
             device,
@@ -327,6 +339,9 @@ def train(args):
             optimizer
         )
 
+        if parallel.rank() != 0:
+            parallel.barrier()
+            continue
         val_metrics = run_epoch(
             model,
             val_loader,
@@ -364,8 +379,9 @@ def train(args):
             torch.save(checkpoint, weights_dir / "best.pt")
 
         save_results(history, save_dir)
+        parallel.barrier()
 
-        print(
+        parallel.log(
             f"Epoch {epoch + 1}/{args.epochs} | "
             f"Train: {train_metrics['loss']:.4f} | "
             f"Val: {val_metrics['loss']:.4f} | "
@@ -373,9 +389,9 @@ def train(args):
             + (" | Best model saved" if is_best else "")
         )
 
-    print(f"\nTraining completed. Results saved to {save_dir}")
+    parallel.log(f"\nTraining completed. Results saved to {save_dir}")
 
 
 if __name__ == "__main__":
     args = parse_args()
-    train(args)
+    parallel.launch(train, args, allow_cpu=True)
