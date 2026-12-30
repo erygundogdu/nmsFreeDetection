@@ -4,6 +4,8 @@ Run `distill_v2.py` to train a student backbone and FPN against DINOv3 SAT.
 This guide uses ResNet-18. Pass `--arch resnet18` explicitly because the CLI
 defaults to ConvNeXt-Tiny.
 
+[Jump to the two-GPU distillation commands](#two-gpu-distillation-commands)
+
 ## Install on Windows or Linux
 
 Use Python 3.10 and an NVIDIA driver compatible with your PyTorch build.
@@ -26,8 +28,9 @@ python -c "import torch; print(torch.__version__, [torch.cuda.get_device_name(i)
 
 ## Copy the data and weights
 
-Copy the contents of a transfer folder into the repository root. Copy
-the two datasets separately. The resulting layout for the default paths is
+Copy the contents of the transfer folder into the repository root. If the
+folder already contains `data/`, copy it alongside `weights/` and `runs/`.
+Otherwise copy the two datasets separately. The resulting layout for the default paths is
 
 ```text
 nmsFreeDetection/
@@ -76,27 +79,49 @@ and the script will attempt to download it. Fresh ResNet runs can download
 the ImageNet weights via torchvision. Resume loads the student directly from
 `last.pt`. With the copied files, model loading works offline.
 
-## Check and resume on two GPUs
+## Two-GPU distillation commands
 
-Run from the repository root. The first command checks data, model weights,
-and one optimizer step in memory. It does not write training outputs.
-Use `--device 0` on a single GPU.
+After installation and file transfer, run these commands from the repository root.
+The first checks the dataset, weights and one optimizer step without writing
+training outputs. The second resumes the run. Copy one command at a time.
+
+### Check the transferred checkpoint
 
 ```sh
-python distill_v2.py --arch resnet18 --device 0 1 --save-dir runs/distillation_resnet18_kl035 --resume --check
-python distill_v2.py --arch resnet18 --device 0 1 --save-dir runs/distillation_resnet18_kl035 --resume
+python distill_v2.py --arch resnet18 --device 0 1 --batch-size 8 --accumulate 1 --save-dir runs/distillation_resnet18_kl035 --resume --check
 ```
+
+### Resume training with four images per GPU
+
+```sh
+python distill_v2.py --arch resnet18 --device 0 1 --batch-size 8 --accumulate 1 --save-dir runs/distillation_resnet18_kl035 --resume
+```
+
+### Larger batch with eight images per GPU
+
+Run this instead of the batch 8 training command if there is enough memory.
+Append `--check` first to test memory usage. This doubles the effective
+batch and approximately halves optimizer updates per epoch.
+
+```sh
+python distill_v2.py --arch resnet18 --device 0 1 --batch-size 16 --accumulate 1 --save-dir runs/distillation_resnet18_kl035 --resume
+```
+
+### Start a new ResNet run
+
+```sh
+python distill_v2.py --arch resnet18 --device 0 1 --batch-size 8 --accumulate 1 --save-dir runs/resnet18_new
+```
+
+`--batch-size` counts all images in one forward pass across all GPUs.
+Each GPU must receive an even number of images. On two GPUs, choose a
+multiple of four. If memory is limited, use `--batch-size 4 --accumulate 2`
+to keep eight images per optimizer update. Use `--device 0` on a single GPU.
 
 Resume restores model, optimizer, AMP scaler and best score at an epoch
 boundary. Use a separate copy of the output folder on each machine.
 Do not run two trainers against the same output folder.
-For a fresh run, choose an unused directory and omit `--resume`.
-
-```sh
-python distill_v2.py --arch resnet18 --device 0 1 --save-dir runs/resnet18_new
-```
-
-See [multi-GPU training](MULTI_GPU.md) for effective batch sizes and detector commands.
+See [multi-GPU training](MULTI_GPU.md) for more examples.
 
 ## Prepare another disk transfer
 
