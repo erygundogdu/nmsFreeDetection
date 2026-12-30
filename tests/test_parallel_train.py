@@ -39,6 +39,35 @@ def worker(args):
 
 
 class ParallelTest(unittest.TestCase):
+    def test_batch_config(self):
+        from distill_v2 import batch_config
+        self.assertEqual(batch_config(1), (2, 4))
+        self.assertEqual(batch_config(2), (4, 2))
+        self.assertEqual(batch_config(2, 8), (8, 1))
+        self.assertEqual(batch_config(2, 16, 2), (16, 2))
+        for size in (0, 2, 6, 9):
+            with self.assertRaises(ValueError):
+                batch_config(2, size)
+
+    def test_large_batch_matches_separate_pairs(self):
+        from distill_v2 import objective
+        torch.manual_seed(7)
+        outputs = [torch.randn(8, c, 4, 4, requires_grad=True) for c in (3, 3, 6, 6)]
+        teacher = torch.randn(8, 6, 4, 4)
+        generator = torch.Generator().manual_seed(13)
+        loss, metrics = objective(outputs, teacher, generator)
+        grads = torch.autograd.grad(loss, outputs)
+        generator.manual_seed(13)
+        separate = [objective([x[i:i+2] for x in outputs], teacher[i:i+2], generator)
+                    for i in range(0, 8, 2)]
+        reference = torch.stack([v for v, _ in separate]).mean()
+        torch.testing.assert_close(loss, reference)
+        torch.testing.assert_close(grads, torch.autograd.grad(reference, outputs))
+        for name, value in metrics.items():
+            self.assertAlmostEqual(value, sum(m[name] for _, m in separate) / 4, places=5)
+        with self.assertRaises(ValueError):
+            objective([x[:3] for x in outputs], teacher[:3])
+
     @patch('torch.cuda.device_count', return_value=2)
     def test_devices(self, count):
         for value in (['0', '1'], ['0,1'], ['cuda:0', 'cuda:1']):

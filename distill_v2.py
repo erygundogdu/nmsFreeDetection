@@ -76,7 +76,7 @@ def retrieval_kl(t, projected, generator=None, queries=128, tau=.05):
     return (losses[0] + losses[1]) / 2
 
 
-def objective(outputs, patch, generator=None):
+def pair_terms(outputs, patch, generator=None):
     # All losses are computed in FP32 outside autocast.
     p3, n3, p_proj, n_proj = outputs
     t = unit(patch)
@@ -98,10 +98,23 @@ def objective(outputs, patch, generator=None):
         return v[0].index_select(1, i).T @ v[1].index_select(1, j)
 
     decoded = unit(n_proj)
-    terms = dict(p3_gram=gram(unit(p3)), p3_cos=direct(unit(p_proj)),
-                 n3_gram=gram(n), n3_cos=direct(decoded),
-                 cross=F.mse_loss(pairs(n), pairs(t)),
-                 retrieval_kl=retrieval_kl(t, decoded, generator))
+    return dict(p3_gram=gram(unit(p3)), p3_cos=direct(unit(p_proj)),
+                n3_gram=gram(n), n3_cos=direct(decoded),
+                cross=F.mse_loss(pairs(n), pairs(t)),
+                retrieval_kl=retrieval_kl(t, decoded, generator))
+
+
+def objective(outputs, patch, generator=None):
+    batch = patch.size(0)
+    if not batch or batch % 2 or any(x.size(0) != batch for x in outputs):
+        raise ValueError('Teacher and student must have matching batches of complete image pairs.')
+    # Each adjacent pair gets independent query samples after the batched forward.
+    if batch == 2:
+        terms = pair_terms(outputs, patch, generator)
+    else:
+        pairs = [pair_terms([x[i:i+2] for x in outputs], patch[i:i+2], generator)
+                 for i in range(0, batch, 2)]
+        terms = {k: torch.stack([p[k] for p in pairs]).mean() for k in WEIGHTS}
     loss = sum(terms[k] * w for k, w in WEIGHTS.items())
     if not torch.isfinite(loss):
         raise FloatingPointError(str(terms))
@@ -284,15 +297,24 @@ def save_atomic(obj, path):
     tmp.replace(path)
 
 
-def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA,
-          val_data=None, weights_dir=DEFAULT_WEIGHTS, check=False):
-    world = parallel.gpu_count()
-    rank = parallel.rank()
+def batch_config(world, batch_size=None, accumulate=None):
+    global_batch = 2 * world if batch_size is None else batch_size
+    if global_batch < 1 or global_batch % (2 * world):
+        raise ValueError(f'--batch-size must be a positive multiple of {2 * world} '
+                         f'for {world} GPU(s) so each GPU gets complete image pairs.')
     if accumulate is None:
-        accumulate = max(1, round(4 / world))
+        accumulate = max(1, round(8 / global_batch))
     if accumulate < 1:
         raise ValueError('--accumulate must be positive')
-    global_batch = 2 * world
+    return global_batch, accumulate
+
+
+def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA,
+          val_data=None, weights_dir=DEFAULT_WEIGHTS, check=False, batch_size=None):
+    world = parallel.gpu_count()
+    rank = parallel.rank()
+    global_batch, accumulate = batch_config(world, batch_size, accumulate)
+    per_gpu = global_batch // world
     if resume and not (folder/'last.pt').is_file():
         raise FileNotFoundError(f'--resume requires {folder / "last.pt"}')
     if not check and not resume and any((folder/name).exists() for name in ('metrics.csv', 'last.pt', 'best.pt')):
@@ -301,7 +323,7 @@ def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA
         raise FileNotFoundError(f'Missing DIOR directory {data}. Set --data to YOLODIOR-R.')
     dataset = setup(data)
     if len(dataset) < global_batch:
-        raise ValueError('Need at least two images per GPU.')
+        raise ValueError(f'Need at least {global_batch} training images for this batch size.')
     val = validation_paths(val_data or data.parent / 'ShipRSImageNet_V1.1')
     parallel.log('Validation:', val[0].parent, '| Local weights:', weights_dir)
     if rank == 0 and not check:
@@ -343,12 +365,12 @@ def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA
         np.random.seed(seed)
     # Cross-image objectives always operate on a complete local pair.
     sampler = parallel.sampler(dataset, seed=42, drop_last=True)
-    loader = DataLoader(dataset, batch_size=2 * parallel.local_replicas(), shuffle=sampler is None, sampler=sampler,
+    loader = DataLoader(dataset, batch_size=per_gpu * parallel.local_replicas(), shuffle=sampler is None, sampler=sampler,
                         drop_last=True, pin_memory=True, num_workers=2, persistent_workers=True,
                         multiprocessing_context=parallel.loader_context(2))
     train_model = parallel.wrap(PairLoss(teacher, student) if parallel.local_replicas() > 1 else student)
     parallel.log('Student', arch, student.initial_weights, 'Teacher', SAT_TEACHER)
-    parallel.log(f'20 epochs | {world} GPU(s) x 2 images x {accumulate} passes = '
+    parallel.log(f'20 epochs | {world} GPU(s) x {per_gpu} images x {accumulate} passes = '
           f'{global_batch * accumulate} images/update | 800 -> 1600 | ShipRS val 32', WEIGHTS)
     if check:
         for path in val:
@@ -360,7 +382,8 @@ def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA
         success, norm = update(student, optimizer, scaler)
         if not success or not np.isfinite(norm):
             raise FloatingPointError('Check failed: optimizer step skipped or non-finite gradient.')
-        parallel.log('Check passed. No training files written.', parallel.mean_metrics(metrics, images.device))
+        parallel.log('Check passed. No training files written.', parallel.mean_metrics(metrics, images.device),
+                     memory())
         return
     if rank == 0 and start_epoch == 1:
         save_maps(teacher, student, folder, 0, data)
@@ -419,7 +442,8 @@ def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA
         best = min(best, validation['total'])
         ck = dict(epoch=epoch, student=student.state_dict(), optimizer=optimizer.state_dict(),
                   scaler=scaler.state_dict(), best=best, validation=validation, train=stats,
-                  weights=WEIGHTS, teacher=SAT_TEACHER, initial=student.initial_weights, arch=arch)
+                  weights=WEIGHTS, teacher=SAT_TEACHER, initial=student.initial_weights, arch=arch,
+                  batch_size=global_batch, accumulate=accumulate, gpu_count=world)
         save_atomic(ck, folder/'last.pt')
         if improved:
             save_atomic(ck, folder/'best.pt')
@@ -438,7 +462,8 @@ def main(args):
     local_data = ROOT / 'data' / 'YOLODIOR-R'
     data = args.data or (local_data if local_data.is_dir() else DEFAULT_DATA)
     train(args.save_dir or Path('runs') / default_dir, args.resume, args.arch, args.accumulate,
-          data=data, val_data=args.val_data, weights_dir=args.weights_dir, check=args.check)
+          data=data, val_data=args.val_data, weights_dir=args.weights_dir, check=args.check,
+          batch_size=args.batch_size)
 
 
 if __name__ == '__main__':
@@ -451,5 +476,6 @@ if __name__ == '__main__':
     parser.add_argument('--weights-dir', type=Path, default=DEFAULT_WEIGHTS, help='Portable model directory')
     parser.add_argument('--check', action='store_true', help='Run one optimizer step in memory without saving')
     parallel.add_device_argument(parser)
+    parser.add_argument('--batch-size', type=int, help='Global images per forward, even per GPU (default 2 per GPU)')
     parser.add_argument('--accumulate', type=int, help='Steps per update (default targets 8 images globally)')
     parallel.launch(main, parser.parse_args())
