@@ -13,6 +13,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from backbone import Backbone
+import parallel_train as parallel
 from dataloader import DIORDataset
 
 
@@ -292,7 +293,7 @@ def load_models(args, device):
     else:
         student_backbone = load_dino_student()
 
-    print(f"Student ConvNeXt-Tiny initialized from {args.student_weights or DINO_STUDENT}")
+    parallel.log(f"Student ConvNeXt-Tiny initialized from {args.student_weights or DINO_STUDENT}")
     teacher = Teacher(teacher_backbone).to(device)
     student = Student(student_backbone).to(device)
 
@@ -312,7 +313,7 @@ def export_epoch_maps(args, epoch, teacher, student):
         from feature_maps import save_maps
         save_maps(args, epoch, teacher, student, teacher_input)
     except Exception as exc:
-        print(f"Feature export failed at epoch {epoch}: {exc!r}", flush=True)
+        parallel.log(f"Feature export failed at epoch {epoch}: {exc!r}", flush=True)
 
 
 def train(args):
@@ -331,10 +332,13 @@ def train(args):
 
     device = torch.device(args.device)
 
-    random.seed(args.seed)
-    np.random.seed(args.seed)
-    torch.manual_seed(args.seed)
-    torch.cuda.manual_seed_all(args.seed)
+    world = parallel.world_size()
+    local_batch = args.batch_size * parallel.local_replicas()
+    rank = parallel.rank()
+    random.seed(args.seed + rank)
+    np.random.seed(args.seed + rank)
+    torch.manual_seed(args.seed + rank)
+    torch.cuda.manual_seed_all(args.seed + rank)
 
     torch.backends.cudnn.benchmark = True
 
@@ -347,18 +351,26 @@ def train(args):
     # Dataset
     dataset = DIORDataset(args.data, args.imgsz)
 
+    sampler = parallel.sampler(dataset, seed=args.seed)
     loader = DataLoader(
         dataset,
-        batch_size=args.batch_size,
-        shuffle=True,
+        batch_size=local_batch,
+        shuffle=sampler is None,
+        sampler=sampler,
         num_workers=args.workers,
+        multiprocessing_context=parallel.loader_context(args.workers),
         pin_memory=True,
         drop_last=False,
     )
 
     # Models
     teacher, student = load_models(args, device)
-    export_epoch_maps(args, 0, teacher, student)
+    # Local Hub backbones can include an unused classification head.
+    distributed_student = parallel.wrap(student, find_unused_parameters=bool(args.student_weights))
+    train_teacher = parallel.wrap(teacher) if parallel.local_replicas() > 1 else teacher
+    if rank == 0:
+        export_epoch_maps(args, 0, teacher, student)
+    parallel.barrier()
 
     # Optimizer
     optimizer = torch.optim.AdamW(
@@ -384,15 +396,15 @@ def train(args):
     # YOLOv7-style automatic mixed precision
     scaler = torch.amp.GradScaler("cuda", init_scale=128.0)
 
-    effective = args.batch_size * args.accumulate
+    effective = local_batch * args.accumulate
     log_path = save_dir / "metrics.csv"
     grid = args.teacher_imgsz // 16
     shared_grid = args.imgsz // 16
-    print(f"Hybrid Gram grids  G2 {grid}x{grid}  |  G3/G4 {shared_grid}x{shared_grid}")
-    print(f"Loss weights  global={args.lambda_global:g}  G2={args.lambda_stage2:g}  "
+    parallel.log(f"Hybrid Gram grids  G2 {grid}x{grid}  |  G3/G4 {shared_grid}x{shared_grid}")
+    parallel.log(f"Loss weights  global={args.lambda_global:g}  G2={args.lambda_stage2:g}  "
           f"G3={args.lambda_stage3:g}  G4={args.lambda_stage4:g}")
-    print(f"AdamW  betas={optimizer.defaults['betas']}  lr={args.lr:g}  wd={args.weight_decay:g}")
-    print(f"Batch {args.batch_size} x {args.accumulate} passes = {effective} images/update"
+    parallel.log(f"AdamW  betas={optimizer.defaults['betas']}  lr={args.lr:g}  wd={args.weight_decay:g}")
+    parallel.log(f"Batch {parallel.gpu_count()} GPUs x {args.batch_size} x {args.accumulate} passes = {effective * world} images/update"
           f"  |  Student {args.imgsz}  Teacher {args.teacher_imgsz}  |  {log_path}")
 
     # DINOv3 ConvNeXt LVD normalization
@@ -403,6 +415,8 @@ def train(args):
 
     for epoch in range(args.epochs):
 
+        if sampler is not None:
+            sampler.set_epoch(epoch)
         student.train()
         teacher.eval()
 
@@ -412,9 +426,9 @@ def train(args):
         seen = updates = skipped = 0
         lr = optimizer.param_groups[0]["lr"]
         optimizer.zero_grad(set_to_none=True)
-        print(f"\nEpoch {epoch+1}/{args.epochs}   LR {lr:.3g}   Running averages")
-        print("  Images  Updates     Loss   Global       G2       G3       G4   img/s  Peak GB  AMP skips")
-        pbar = tqdm(loader, dynamic_ncols=True, unit="batch", mininterval=0.5, leave=False)
+        parallel.log(f"\nEpoch {epoch+1}/{args.epochs}   LR {lr:.3g}   Running averages")
+        parallel.log("  Images  Updates     Loss   Global       G2       G3       G4   img/s  Peak GB  AMP skips")
+        pbar = tqdm(loader, disable=rank != 0, dynamic_ncols=True, unit="batch", mininterval=0.5, leave=False)
         for step, images in enumerate(pbar, 1):
 
             images = images.to(
@@ -424,7 +438,7 @@ def train(args):
 
             # Weight each image equally, including a partial final accumulation window.
             if (step - 1) % args.accumulate == 0:
-                window_size = min(effective, len(dataset) - seen)
+                window_size = min(effective, len(loader.sampler) - seen)
             teacher_images = teacher_input(images, args.teacher_imgsz)
 
             student_images = normalize_image(
@@ -433,35 +447,37 @@ def train(args):
                 student_std,
             )
 
-            # FP16 AMP
-            with torch.amp.autocast(
-                "cuda",
-                enabled=True,
-                dtype=torch.float16,
-            ):
+            do_update = step % args.accumulate == 0 or step == len(loader)
+            with parallel.accumulate(distributed_student, do_update):
+                # FP16 AMP
+                with torch.amp.autocast(
+                    "cuda",
+                    enabled=True,
+                    dtype=torch.float16,
+                ):
 
-                with torch.no_grad():
-                    teacher_outputs = teacher(teacher_images)
+                    with torch.no_grad():
+                        teacher_outputs = train_teacher(teacher_images)
 
-                student_outputs = student(student_images)
+                    student_outputs = distributed_student(student_images)
 
-                loss, metrics = criterion(
-                    student_outputs,
-                    teacher_outputs,
-                )
+                    loss, metrics = criterion(
+                        student_outputs,
+                        teacher_outputs,
+                    )
 
-            if not torch.isfinite(loss):
-                raise FloatingPointError(
-                    f"Non-finite loss detected: {metrics}"
-                )
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(
+                        f"Non-finite loss detected: {metrics}"
+                    )
 
-            n = images.shape[0]
-            scaler.scale(loss * (n / window_size)).backward()
+                n = images.shape[0]
+                scaler.scale(loss * (n / window_size)).backward()
             seen += n
             for key in totals:
                 totals[key] += metrics[key] * n
 
-            if step % args.accumulate == 0 or step == len(loader):
+            if do_update:
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(student.parameters(), max_norm=10.0)
                 previous_scale = scaler.get_scale()
@@ -477,12 +493,14 @@ def train(args):
                 f"loss {totals['total']/seen:.4f}  updates {updates}", refresh=False
             )
             if step % args.log_every == 0 or step == len(loader):
-                avg = {k: v / seen for k, v in totals.items()}
-                speed = seen / (time.monotonic() - start)
+                avg = parallel.mean_metrics({k: v / seen for k, v in totals.items()}, device)
+                if rank != 0:
+                    continue
+                speed = seen * world / (time.monotonic() - start)
                 peak = torch.cuda.max_memory_allocated(device) / 1024**3
                 losses = " ".join(f"{value:8.4f}" for value in avg.values())
-                tqdm.write(f"{seen:8} {updates:8} {losses} {speed:7.2f} {peak:8.2f} {skipped:10}")
-                row = dict(epoch=epoch+1, images=seen, updates=updates, lr=lr, **avg,
+                tqdm.write(f"{seen * world:8} {updates:8} {losses} {speed:7.2f} {peak:8.2f} {skipped:10}")
+                row = dict(epoch=epoch+1, images=seen * world, updates=updates, lr=lr, **avg,
                            images_per_sec=speed, peak_gib=peak, amp_skips=skipped)
                 with log_path.open("a", newline="") as file:
                     writer = csv.DictWriter(file, fieldnames=row)
@@ -492,9 +510,12 @@ def train(args):
 
         if not updates:
             raise FloatingPointError("AMP skipped every update. Check gradients and loss scaling.")
-        epoch_loss = totals["total"] / seen
         scheduler.step()
-        print(f"Epoch {epoch+1} complete  |  loss {epoch_loss:.6f}  |  "
+        if rank != 0:
+            parallel.barrier()
+            continue
+        epoch_loss = avg["total"]
+        parallel.log(f"Epoch {epoch+1} complete  |  loss {epoch_loss:.6f}  |  "
               f"best {min(best_loss, epoch_loss):.6f}  |  {time.monotonic()-start:.1f}s")
 
         # Save full training checkpoint
@@ -529,9 +550,10 @@ def train(args):
                 save_dir / "backbone_best.pth",
             )
 
-            print("Best backbone saved.")
+            parallel.log("Best backbone saved.")
 
         export_epoch_maps(args, epoch + 1, teacher, student)
+        parallel.barrier()
 
 
 # ============================================================
@@ -568,7 +590,7 @@ def parse_args():
     parser.add_argument("--lambda-stage3", type=float, default=1.0)
     parser.add_argument("--lambda-stage4", type=float, default=DEFAULT_STAGE4_WEIGHT)
 
-    parser.add_argument("--device", default="cuda:0")
+    parallel.add_device_argument(parser)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--save-dir", default="runs/distillation")
 
@@ -578,4 +600,4 @@ def parse_args():
 if __name__ == "__main__":
 
     args = parse_args()
-    train(args)
+    parallel.launch(train, args)
