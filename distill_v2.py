@@ -24,6 +24,7 @@ from resnet_arch import ResNet18Backbone
 WEIGHTS = dict(p3_gram=1., p3_cos=.25, n3_gram=1., n3_cos=1., cross=.5, retrieval_kl=.35)
 ROOT = Path(__file__).resolve().parent
 DEFAULT_WEIGHTS = ROOT / 'weights'
+VAL_IMAGES = 128
 
 
 class DualStudent(nn.Module):
@@ -225,9 +226,15 @@ def validation_paths(folder=None):
     else:
         raise FileNotFoundError(f'No ImageSets/val.txt under {folder}. Set --val-data to VOC_Format.')
     names = [s.strip() for s in manifest.read_text(encoding='utf-8-sig').splitlines() if s.strip()]
-    if len(names) < 32:
-        raise ValueError(f'{manifest} must list at least 32 validation images.')
-    paths = [root/'JPEGImages'/s for s in random.Random(42).sample(names, 32)]
+    names = list(dict.fromkeys(names))
+    if len(names) < VAL_IMAGES:
+        raise ValueError(f'{manifest} must list at least {VAL_IMAGES} distinct validation images.')
+    # Preserve the original 16 pairs even if random.sample changes its strategy at larger k.
+    rng = random.Random(42)
+    original = rng.sample(names, 32)
+    used = set(original)
+    extra = rng.sample([s for s in names if s not in used], VAL_IMAGES - len(original))
+    paths = [root/'JPEGImages'/s for s in original + extra]
     for path in paths:
         if not path.is_file():
             raise FileNotFoundError(f'Missing validation image: {path}')
@@ -297,6 +304,42 @@ def save_atomic(obj, path):
     tmp.replace(path)
 
 
+def refresh_validation(folder, teacher, student, last, val):
+    """Re-score saved candidates on the same ordered pairs before comparing totals."""
+    names = [p.name for p in val]
+    candidates = [last]
+    if (folder/'best.pt').is_file():
+        previous = torch.load(folder/'best.pt', map_location='cpu', weights_only=True)
+        if previous['epoch'] != last['epoch']:
+            candidates.insert(0, previous)
+    for candidate in candidates:
+        student.load_state_dict(candidate['student'])
+        scores = evaluate(teacher, student, val)
+        if candidate.get('weights') != WEIGHTS:
+            candidate['train'] = None
+        candidate.update(validation=scores, validation_files=names, weights=WEIGHTS)
+    return save_baseline(folder, student, candidates)
+
+
+def save_baseline(folder, student, candidates):
+    """Keep the latest optimizer state for resume even when an earlier model wins."""
+    last = candidates[-1]
+    count = len(last['validation_files'])
+    for candidate in candidates:
+        scores = candidate['validation']
+        record(folder/f'validation_{count}.csv', epoch=candidate['epoch'], **scores)
+        parallel.log(f"Re-scored epoch {candidate['epoch']} on {count} images", scores, flush=True)
+    winner = min(candidates, key=lambda c: c['validation']['total'])
+    last['best'] = winner['best'] = winner['validation']['total']
+    student.load_state_dict(winner['student'])
+    save_atomic(winner, folder/'best.pt')
+    save_atomic(student.backbone.state_dict(), folder/'backbone_best.pth')
+    save_atomic(student.neck.state_dict(), folder/'neck_best.pth')
+    student.load_state_dict(last['student'])
+    save_atomic(last, folder/'last.pt')
+    return last['best']
+
+
 def batch_config(world, batch_size=None, accumulate=None):
     global_batch = 2 * world if batch_size is None else batch_size
     if global_batch < 1 or global_batch % (2 * world):
@@ -325,6 +368,7 @@ def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA
     if len(dataset) < global_batch:
         raise ValueError(f'Need at least {global_batch} training images for this batch size.')
     val = validation_paths(val_data or data.parent / 'ShipRSImageNet_V1.1')
+    val_names = [p.name for p in val]
     parallel.log('Validation:', val[0].parent, '| Local weights:', weights_dir)
     if rank == 0 and not check:
         folder.mkdir(parents=True, exist_ok=True)
@@ -345,18 +389,10 @@ def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA
         scaler.load_state_dict(ck['scaler'])
         start_epoch, best = ck['epoch']+1, ck['best']
         parallel.log(f"Resumed epoch {ck['epoch']} with optimizer and AMP scaler", flush=True)
-        if not check and rank == 0 and ck.get('weights') != WEIGHTS:
-            if (folder/'metrics.csv').exists():
+        if not check and rank == 0 and (ck.get('weights') != WEIGHTS or ck.get('validation_files') != val_names):
+            if ck.get('weights') != WEIGHTS and (folder/'metrics.csv').exists():
                 raise ValueError('Loss changed. Copy last.pt to a fresh --save-dir before resuming.')
-            validation = evaluate(teacher, student, val)
-            best = validation['total']
-            record(folder/'validation.csv', epoch=ck['epoch'], **validation)
-            ck.update(best=best, validation=validation, weights=WEIGHTS, train=None)
-            save_atomic(ck, folder/'best.pt')
-            save_atomic(student.backbone.state_dict(), folder/'backbone_best.pth')
-            save_atomic(student.neck.state_dict(), folder/'neck_best.pth')
-            save_atomic(ck, folder/'last.pt')
-            parallel.log('Re-scored baseline', validation, flush=True)
+            best = refresh_validation(folder, teacher, student, ck, val)
         del ck
     if resume or world > 1:
         seed = 42 + start_epoch + rank
@@ -371,7 +407,7 @@ def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA
     train_model = parallel.wrap(PairLoss(teacher, student) if parallel.local_replicas() > 1 else student)
     parallel.log('Student', arch, student.initial_weights, 'Teacher', SAT_TEACHER)
     parallel.log(f'20 epochs | {world} GPU(s) x {per_gpu} images x {accumulate} passes = '
-          f'{global_batch * accumulate} images/update | 800 -> 1600 | ShipRS val 32', WEIGHTS)
+          f'{global_batch * accumulate} images/update | 800 -> 1600 | ShipRS val {len(val)}', WEIGHTS)
     if check:
         for path in val:
             read_image(path)
@@ -437,11 +473,11 @@ def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA
             parallel.barrier()
             continue
         validation = evaluate(teacher, student, val)
-        record(folder/'validation.csv', epoch=epoch, **validation)
+        record(folder/f'validation_{len(val)}.csv', epoch=epoch, **validation)
         improved = validation['total'] < best
         best = min(best, validation['total'])
         ck = dict(epoch=epoch, student=student.state_dict(), optimizer=optimizer.state_dict(),
-                  scaler=scaler.state_dict(), best=best, validation=validation, train=stats,
+                  scaler=scaler.state_dict(), best=best, validation=validation, validation_files=val_names, train=stats,
                   weights=WEIGHTS, teacher=SAT_TEACHER, initial=student.initial_weights, arch=arch,
                   batch_size=global_batch, accumulate=accumulate, gpu_count=world)
         save_atomic(ck, folder/'last.pt')

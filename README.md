@@ -57,8 +57,14 @@ nmsFreeDetection/
 ```
 
 The unlabeled DIOR loader reads all split image directories under the
-selected root. Validation uses a fixed sample of 32 ShipRS images. Keep the
+selected root. Validation uses 128 fixed ShipRS images (64 pairs). Keep the
 original validation list and filenames. Labels are not required.
+If you copied the older 32-image transfer, update the ShipRS folder before
+resuming. The original 16 pairs stay in order and 48 new pairs follow them.
+When a checkpoint has no matching validation list, the first resume re-scores
+the available best and last checkpoints before selecting the best score.
+New scores go to `validation_128.csv` in the run directory. Older scores in
+`validation.csv` are left untouched.
 The previous sibling dataset layout remains a fallback when `data/YOLODIOR-R`
 is absent.
 
