@@ -15,21 +15,26 @@ from torchvision.transforms.functional import to_tensor, normalize
 
 import parallel_train as parallel
 from dataloader import DIORDataset, letterbox
-from distill import DEFAULT_DATA, DINO_STUDENT, SAT_TEACHER, Teacher, load_dino_student, teacher_input
+from backbone import Backbone
+from distill import (DEFAULT_DATA, DINO_STUDENT, SAT_TEACHER, Teacher,
+                     load_dino_model, load_dino_student, teacher_input)
 from neck import FPN
 from resnet_arch import ResNet18Backbone
 
 WEIGHTS = dict(p3_gram=1., p3_cos=.25, n3_gram=1., n3_cos=1., cross=.5, retrieval_kl=.35)
+ROOT = Path(__file__).resolve().parent
+DEFAULT_WEIGHTS = ROOT / 'weights'
 
 
 class DualStudent(nn.Module):
-    def __init__(self, arch='convnext'):
+    def __init__(self, arch='convnext', weights_dir=DEFAULT_WEIGHTS, pretrained=True):
         super().__init__()
         if arch == 'resnet18':
-            self.backbone = ResNet18Backbone()
+            path = weights_dir / 'resnet18-f37072fd.pth'
+            self.backbone = ResNet18Backbone(pretrained, path if pretrained and path.is_file() else None)
             self.initial_weights = self.backbone.initial_weights
         elif arch == 'convnext':
-            self.backbone = load_dino_student()
+            self.backbone = load_dino_student(weights_dir / 'convnext') if pretrained else Backbone(False)
             self.initial_weights = DINO_STUDENT
         else:
             raise ValueError(f'Unknown student architecture: {arch}')
@@ -178,10 +183,9 @@ def smoke(teacher, student, optimizer, scaler, data):
     assert all(p.grad is None for p in teacher.parameters())
 
 
-def build(arch='convnext'):
-    from transformers import AutoModel
-    teacher = Teacher(AutoModel.from_pretrained(SAT_TEACHER, local_files_only=True)).cuda().eval()
-    student = DualStudent(arch).cuda()
+def build(arch='convnext', weights_dir=DEFAULT_WEIGHTS, pretrained=True):
+    teacher = Teacher(load_dino_model(SAT_TEACHER, weights_dir / 'teacher')).cuda().eval()
+    student = DualStudent(arch, weights_dir, pretrained).cuda()
     optimizer = torch.optim.AdamW([
         {'params': student.backbone.parameters(), 'lr': 1e-5},
         {'params': student.neck.parameters()},
@@ -191,19 +195,29 @@ def build(arch='convnext'):
     return teacher, student, optimizer, torch.amp.GradScaler('cuda', init_scale=128.)
 
 
-def setup():
+def setup(data=DEFAULT_DATA):
     random.seed(42)
     np.random.seed(42)
     torch.manual_seed(42)
     torch.backends.cuda.matmul.allow_tf32 = False
-    return DIORDataset(DEFAULT_DATA, 800)
+    return DIORDataset(data, 800)
 
 
-def validation_paths():
-    root = DEFAULT_DATA.parent/'ShipRSImageNet_V1.1/dataset/ShipRSImageNet/VOC_Format'
-    names = (root/'ImageSets/val.txt').read_text().splitlines()
-    paths = random.Random(42).sample([root/'JPEGImages'/s.strip() for s in names if s.strip()], 32)
-    assert all(p.is_file() for p in paths)
+def validation_paths(folder=None):
+    folder = folder or DEFAULT_DATA.parent / 'ShipRSImageNet_V1.1'
+    for root in (folder, folder/'VOC_Format', folder/'dataset/ShipRSImageNet/VOC_Format'):
+        manifest = root / 'ImageSets/val.txt'
+        if manifest.is_file():
+            break
+    else:
+        raise FileNotFoundError(f'No ImageSets/val.txt under {folder}. Set --val-data to VOC_Format.')
+    names = [s.strip() for s in manifest.read_text(encoding='utf-8-sig').splitlines() if s.strip()]
+    if len(names) < 32:
+        raise ValueError(f'{manifest} must list at least 32 validation images.')
+    paths = [root/'JPEGImages'/s for s in random.Random(42).sample(names, 32)]
+    for path in paths:
+        if not path.is_file():
+            raise FileNotFoundError(f'Missing validation image: {path}')
     return paths
 
 
@@ -227,7 +241,7 @@ def evaluate(teacher, student, paths):
 
 
 @torch.inference_mode()
-def save_maps(teacher, student, folder, epoch):
+def save_maps(teacher, student, folder, epoch, data=DEFAULT_DATA):
     from feature_maps import cosine_map, render
     try:
         import feature_maps_local as probe_config
@@ -240,7 +254,7 @@ def save_maps(teacher, student, folder, epoch):
     dest = folder/'feature_maps'/f'epoch_{epoch:03d}'
     dest.mkdir(parents=True, exist_ok=True)
     groups = {}
-    for group, path, xy in probe_config.probes(DEFAULT_DATA):
+    for group, path, xy in probe_config.probes(data):
         image = read_image(path)
         x = to_tensor(image)[None].cuda()
         with torch.amp.autocast('cuda', dtype=torch.float16):
@@ -270,7 +284,8 @@ def save_atomic(obj, path):
     tmp.replace(path)
 
 
-def train(folder, resume, arch='convnext', accumulate=None):
+def train(folder, resume, arch='convnext', accumulate=None, *, data=DEFAULT_DATA,
+          val_data=None, weights_dir=DEFAULT_WEIGHTS, check=False):
     world = parallel.gpu_count()
     rank = parallel.rank()
     if accumulate is None:
@@ -278,14 +293,26 @@ def train(folder, resume, arch='convnext', accumulate=None):
     if accumulate < 1:
         raise ValueError('--accumulate must be positive')
     global_batch = 2 * world
-    folder.mkdir(parents=True, exist_ok=True)
-    if not resume and (folder/'metrics.csv').exists():
+    if resume and not (folder/'last.pt').is_file():
+        raise FileNotFoundError(f'--resume requires {folder / "last.pt"}')
+    if not check and not resume and any((folder/name).exists() for name in ('metrics.csv', 'last.pt', 'best.pt')):
         raise FileExistsError(f"Existing run in {folder}. Use --resume or a different --save-dir.")
-    dataset = setup()
-    val = validation_paths()
-    if rank == 0:
+    if not data.is_dir():
+        raise FileNotFoundError(f'Missing DIOR directory {data}. Set --data to YOLODIOR-R.')
+    dataset = setup(data)
+    if len(dataset) < global_batch:
+        raise ValueError('Need at least two images per GPU.')
+    val = validation_paths(val_data or data.parent / 'ShipRSImageNet_V1.1')
+    parallel.log('Validation:', val[0].parent, '| Local weights:', weights_dir)
+    if rank == 0 and not check:
+        folder.mkdir(parents=True, exist_ok=True)
         (folder/'validation_files.txt').write_text('\n'.join(map(str,val)))
-    teacher, student, optimizer, scaler = build(arch)
+    # Let one process populate pretrained caches before the other ranks read them.
+    if rank != 0:
+        parallel.barrier()
+    teacher, student, optimizer, scaler = build(arch, weights_dir, pretrained=not resume)
+    if rank == 0:
+        parallel.barrier()
     start_epoch, best = 1, float('inf')
     if resume:
         ck = torch.load(folder/'last.pt', map_location='cpu', weights_only=True)
@@ -296,7 +323,7 @@ def train(folder, resume, arch='convnext', accumulate=None):
         scaler.load_state_dict(ck['scaler'])
         start_epoch, best = ck['epoch']+1, ck['best']
         parallel.log(f"Resumed epoch {ck['epoch']} with optimizer and AMP scaler", flush=True)
-        if rank == 0 and ck.get('weights') != WEIGHTS:
+        if not check and rank == 0 and ck.get('weights') != WEIGHTS:
             if (folder/'metrics.csv').exists():
                 raise ValueError('Loss changed. Copy last.pt to a fresh --save-dir before resuming.')
             validation = evaluate(teacher, student, val)
@@ -319,14 +346,24 @@ def train(folder, resume, arch='convnext', accumulate=None):
     loader = DataLoader(dataset, batch_size=2 * parallel.local_replicas(), shuffle=sampler is None, sampler=sampler,
                         drop_last=True, pin_memory=True, num_workers=2, persistent_workers=True,
                         multiprocessing_context=parallel.loader_context(2))
-    if not len(loader):
-        raise ValueError('Need at least two images per GPU.')
     train_model = parallel.wrap(PairLoss(teacher, student) if parallel.local_replicas() > 1 else student)
     parallel.log('Student', arch, student.initial_weights, 'Teacher', SAT_TEACHER)
     parallel.log(f'20 epochs | {world} GPU(s) x 2 images x {accumulate} passes = '
           f'{global_batch * accumulate} images/update | 800 -> 1600 | ShipRS val 32', WEIGHTS)
+    if check:
+        for path in val:
+            read_image(path)
+        set_phase(student, optimizer, False)
+        images = next(iter(loader)).cuda()
+        loss, metrics = train_batch(teacher, train_model, images)
+        scaler.scale(loss).backward()
+        success, norm = update(student, optimizer, scaler)
+        if not success or not np.isfinite(norm):
+            raise FloatingPointError('Check failed: optimizer step skipped or non-finite gradient.')
+        parallel.log('Check passed. No training files written.', parallel.mean_metrics(metrics, images.device))
+        return
     if rank == 0 and start_epoch == 1:
-        save_maps(teacher, student, folder, 0)
+        save_maps(teacher, student, folder, 0, data)
     parallel.barrier()
     for epoch in range(start_epoch, 21):
         if sampler is not None:
@@ -392,13 +429,16 @@ def train(folder, resume, arch='convnext', accumulate=None):
         if epoch == 2 or epoch % 5 == 0:
             save_atomic(dict(backbone=student.backbone.state_dict(),neck=student.neck.state_dict()),
                         folder/f'pyramid_{epoch:03d}.pt')
-            save_maps(teacher, student, folder, epoch)
+            save_maps(teacher, student, folder, epoch, data)
         parallel.barrier()
 
 
 def main(args):
     default_dir = 'distillation_resnet18' if args.arch == 'resnet18' else 'distillation_v2'
-    train(args.save_dir or Path('runs') / default_dir, args.resume, args.arch, args.accumulate)
+    local_data = ROOT / 'data' / 'YOLODIOR-R'
+    data = args.data or (local_data if local_data.is_dir() else DEFAULT_DATA)
+    train(args.save_dir or Path('runs') / default_dir, args.resume, args.arch, args.accumulate,
+          data=data, val_data=args.val_data, weights_dir=args.weights_dir, check=args.check)
 
 
 if __name__ == '__main__':
@@ -406,6 +446,10 @@ if __name__ == '__main__':
     parser.add_argument('--arch', choices=('convnext', 'resnet18'), default='convnext')
     parser.add_argument('--save-dir', type=Path)
     parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--data', type=Path, help='DIOR root with train/images, val/images and test/images')
+    parser.add_argument('--val-data', type=Path, help='ShipRSImageNet_V1.1 root or VOC_Format directory')
+    parser.add_argument('--weights-dir', type=Path, default=DEFAULT_WEIGHTS, help='Portable model directory')
+    parser.add_argument('--check', action='store_true', help='Run one optimizer step in memory without saving')
     parallel.add_device_argument(parser)
     parser.add_argument('--accumulate', type=int, help='Steps per update (default targets 8 images globally)')
     parallel.launch(main, parser.parse_args())

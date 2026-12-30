@@ -249,12 +249,29 @@ class DistillationLoss(nn.Module):
 # Model loading
 # ============================================================
 
-@torch.no_grad()
-def load_dino_student():
-    """Copy DINOv3's four ConvNeXt stages into the detector's checkpoint layout."""
+def load_dino_model(model_id, directory=None):
+    """Prefer portable files, then the local Hugging Face cache, then the Hub."""
     from transformers import AutoModel
+    if directory is not None and directory.exists():
+        for name in ('config.json', 'model.safetensors'):
+            if not (directory / name).is_file():
+                raise FileNotFoundError(f'Incomplete model directory: missing {directory / name}')
+        return AutoModel.from_pretrained(str(directory), local_files_only=True)
+    try:
+        return AutoModel.from_pretrained(model_id, local_files_only=True)
+    except OSError:
+        parallel.log(f'Downloading {model_id} from Hugging Face')
+    try:
+        return AutoModel.from_pretrained(model_id)
+    except OSError as exc:
+        raise RuntimeError(f'Could not load {model_id}. Copy the weights folder or sign in '
+                           'with hf auth login using an account with model access.') from exc
 
-    source = AutoModel.from_pretrained(DINO_STUDENT, local_files_only=True)
+
+@torch.no_grad()
+def load_dino_student(directory=None):
+    """Copy DINOv3's four ConvNeXt stages into the detector's checkpoint layout."""
+    source = load_dino_model(DINO_STUDENT, directory)
     backbone = Backbone(pretrained=False)
     stages = (backbone.stage1, backbone.stage2, backbone.stage3, backbone.stage4)
     for src, dst in zip(source.model.stages, stages, strict=True):
@@ -281,9 +298,7 @@ def load_models(args, device):
             weights=str(Path(args.teacher_weights).resolve()),
         )
     else:
-        from transformers import AutoModel
-
-        teacher_backbone = AutoModel.from_pretrained(SAT_TEACHER, local_files_only=True)
+        teacher_backbone = load_dino_model(SAT_TEACHER)
 
     if args.student_weights:
         student_backbone = torch.hub.load(

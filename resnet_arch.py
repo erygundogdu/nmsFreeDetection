@@ -1,4 +1,5 @@
 """ResNet-18 pyramid with a pre-activation P3 tap for distillation."""
+import torch
 from torch import nn
 from torchvision.models import ResNet18_Weights, resnet18
 
@@ -8,10 +9,12 @@ class ResNet18Backbone(nn.Module):
     strides = (8, 16, 32)
     initial_weights = "torchvision.ResNet18_Weights.IMAGENET1K_V1"
 
-    def __init__(self, pretrained=True):
+    def __init__(self, pretrained=True, weights_path=None):
         super().__init__()
-        weights = ResNet18_Weights.IMAGENET1K_V1 if pretrained else None
+        weights = ResNet18_Weights.IMAGENET1K_V1 if pretrained and weights_path is None else None
         net = resnet18(weights=weights)
+        if weights_path is not None:
+            net.load_state_dict(torch.load(weights_path, map_location='cpu', weights_only=True))
         self.conv1, self.bn1 = net.conv1, net.bn1
         self.relu = nn.LeakyReLU(0.1, inplace=True)
         self.maxpool = net.maxpool

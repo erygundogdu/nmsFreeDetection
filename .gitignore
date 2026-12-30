@@ -11,6 +11,12 @@ __pycache__/
 
 # Training checkpoints, metrics, and inference outputs
 /runs/
+/data/
+/weights/
+*.pt
+*.pth
+*.safetensors
+.env
 
 # Local visualization scripts
 /export_*.py
